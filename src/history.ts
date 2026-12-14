@@ -120,8 +120,16 @@ function dateRange(today: string, days: number): string[] {
   return out;
 }
 
-/** Days are calendar dates in `timeZone` (default UTC); an invalid zone throws a RangeError. */
-export function aggregate(sessions: SessionEntries[], days: number, nowMs: number, timeZone = 'UTC'): HistoryAggregate {
+/** Prices one message; null when its model has no known price. */
+export type PriceFn = (model: string, tokens: TokenCounts) => number | null;
+
+/**
+ * Days are calendar dates in `timeZone` (default UTC); an invalid zone throws a RangeError.
+ * `price` defaults to the Claude price table; agents without known prices pass `() => null`.
+ */
+export function aggregate(
+  sessions: SessionEntries[], days: number, nowMs: number, timeZone = 'UTC', price: PriceFn = estimateCost,
+): HistoryAggregate {
   const dayKey = dayKeyIn(timeZone);
   const dates = dateRange(dayKey(nowMs), days);
   const inWindow = new Set(dates);
@@ -145,7 +153,7 @@ export function aggregate(sessions: SessionEntries[], days: number, nowMs: numbe
       seen.add(e.id);
       sessionActive = true;
 
-      const cost = estimateCost(e.model, e.tokens);
+      const cost = price(e.model, e.tokens);
       totals.messages += 1;
       add(totals.tokens, e.tokens);
       totals.cost += cost ?? 0;

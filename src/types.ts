@@ -35,10 +35,24 @@ export interface PluginAPI {
    * @returns Parsed JSON response from the server
    */
   rpc(method: string, path: string, body?: unknown): Promise<unknown>;
+
+  /**
+   * Project and session actions newer hosts add (feature-detect them: older
+   * hosts lack the functions). This plugin does not use them.
+   */
+  archiveProject?(projectPath: string): Promise<{ ok: boolean; error?: string }>;
+  deleteProject?(projectPath: string): Promise<{ ok: boolean; error?: string }>;
+  archiveSession?(sessionId: string): Promise<{ ok: boolean; error?: string }>;
+  deleteSession?(sessionId: string): Promise<{ ok: boolean; error?: string }>;
 }
 
 /** Shape a plugin entry module must satisfy. */
 export interface PluginModule {
   mount(container: HTMLElement, api: PluginAPI): void | Promise<void>;
   unmount?(container: HTMLElement): void;
+  /**
+   * Chat rows for the tools named in the manifest's `toolRenderers`; hosts
+   * that support it look for this export. Not used by this plugin.
+   */
+  renderTool?: unknown;
 }

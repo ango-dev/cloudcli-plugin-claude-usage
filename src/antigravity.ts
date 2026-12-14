@@ -1,0 +1,233 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { findCli, localBin } from './cli.js';
+import { RpcError, withRpcProcess } from './jsonrpc.js';
+import type { LiveLimit } from './live.js';
+
+// Google Antigravity (`agy`). Everything here comes from running the user's
+// own agy binary; the plugin never reads agy's data directory, token store or
+// conversation files, and never talks to Google itself.
+//
+// What agy 1.5.30 offers, as checked while signed out:
+// - `agy usage --json` ("Show account quota usage"). Signed out it exits 1
+//   with "Please sign in to view account usage." on stderr. The signed-in JSON
+//   could not be checked, so it is read defensively: any object carrying a
+//   remaining fraction or a used percentage becomes a gauge; if none is
+//   recognised, agy's own text output (`agy usage`) is shown as it is.
+// - `agy acp`: `initialize` advertises `_meta.antigravity.tier`; the tier
+//   itself is on a `session/new` result (`_meta.antigravity.tier.name`), which
+//   needs a sign-in. A session that is never prompted is not listed by agy,
+//   the same probe CloudCLI's own Antigravity model picker makes.
+// - No token history: agy reports token usage only on a live chat's ACP
+//   stream, and its conversation store is not a documented format.
+
+export const AGY_CACHE_MS = 5 * 60_000;
+const TIER_CACHE_MS = 60 * 60_000;
+const NOT_SIGNED_IN = 'Not signed in. Run agy in a terminal once and sign in with Google.';
+
+export interface AntigravityStatus {
+  installed: boolean;
+  version: string | null;
+  signedIn: boolean | null;
+  tier: string | null;
+  limits: LiveLimit[];
+  /** agy's own text output, shown when its JSON had no recognisable quota. */
+  text: string | null;
+  /** Why there is nothing to show (not installed, not signed in, a failure). */
+  notice: string | null;
+  fetchedAt: number;
+}
+
+export function findAgy(env: Record<string, string | undefined> = process.env): string | null {
+  return findCli('agy', env, [localBin('agy', env.HOME || os.homedir())]);
+}
+
+function run(command: string, args: string[], timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    execFile(command, args, { timeout: timeoutMs, cwd: scratchDir(), maxBuffer: 4 * 1024 * 1024, env: process.env }, (err, stdout, stderr) => {
+      const errCode = (err as any)?.code;
+      let code = 0;
+      if (err) code = typeof errCode === 'number' ? errCode : 1;
+      resolve({ code, stdout: String(stdout), stderr: String(stderr || (err && !stdout ? err.message : '')) });
+    });
+  });
+}
+
+/** An empty directory of the plugin's own, so agy finds no project settings to load. */
+function scratchDir(): string {
+  const dir = path.join(os.tmpdir(), 'cloudcli-usage-agy');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    return os.tmpdir();
+  }
+  return dir;
+}
+
+// ── `agy usage --json` ─────────────────────────────────────────────────
+
+function firstString(o: any, keys: string[]): string | null {
+  for (const k of keys) if (typeof o?.[k] === 'string' && o[k].trim() !== '') return o[k].trim();
+  return null;
+}
+
+function firstNumber(o: any, keys: string[]): number | null {
+  for (const k of keys) {
+    const v = typeof o?.[k] === 'string' && o[k].trim() !== '' ? Number(o[k]) : o?.[k];
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+  }
+  return null;
+}
+
+/** ISO string, epoch seconds or ms, or a protobuf Timestamp → ISO; null otherwise. */
+export function readTime(v: any): string | null {
+  if (typeof v === 'string') {
+    const ms = Date.parse(v);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+  }
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) return new Date(v < 1e12 ? v * 1000 : v).toISOString();
+  if (v && typeof v === 'object' && v.seconds !== undefined) return readTime(Number(v.seconds));
+  return null;
+}
+
+const LABEL_KEYS = ['displayName', 'display_name', 'label', 'title', 'name', 'modelName', 'model_name', 'model', 'bucket', 'bucketId', 'id'];
+
+/** The percentage used, from a remaining fraction (0..1) or a used percentage; null when neither is there. */
+function usedPercent(o: any): number | null {
+  const remaining = firstNumber(o, ['remainingFraction', 'remaining_fraction']);
+  if (remaining !== null) return (1 - Math.min(1, Math.max(0, remaining))) * 100;
+  return firstNumber(o, ['usedPercentage', 'used_percentage', 'usedPercent', 'used_percent', 'percentUsed', 'percent_used']);
+}
+
+/** Every quota-like object in agy's JSON, as gauges. */
+export function parseAgyQuota(json: unknown): LiveLimit[] {
+  const out: LiveLimit[] = [];
+  const seen = new Set<string>();
+  const visit = (node: any, key: string, depth: number) => {
+    if (depth > 8 || node === null || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      node.forEach((n) => visit(n, key, depth + 1));
+      return;
+    }
+    const pct = usedPercent(node);
+    if (pct !== null) {
+      const label = firstString(node, LABEL_KEYS) ?? (key || 'Quota');
+      const resetsAt = readTime(node.resetTime ?? node.reset_time ?? node.resetsAt ?? node.resets_at ?? node.resetAt);
+      const id = `${label}\n${resetsAt}`;
+      if (!seen.has(id)) {
+        seen.add(id);
+        out.push({ kind: 'quota', label, percent: Math.round(Math.max(0, Math.min(100, pct))), severity: 'normal', resetsAt, model: null });
+      }
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (v && typeof v === 'object') visit(v, k, depth + 1);
+    }
+  };
+  visit(json, '', 0);
+  return out;
+}
+
+/** True when agy's output says it is not signed in. */
+export function isSignedOutMessage(text: string): boolean {
+  return /sign in|signed in|not signed|log ?in|authentication required/i.test(text);
+}
+
+// ── Tier over ACP ──────────────────────────────────────────────────────
+
+/** `_meta.antigravity.tier.name` from a `session/new` result. */
+export function readTier(result: any): string | null {
+  const tier = result?._meta?.antigravity?.tier;
+  if (typeof tier === 'string' && tier.trim()) return tier.trim();
+  return firstString(tier, ['name', 'displayName', 'id']);
+}
+
+async function readTierOverAcp(command: string): Promise<string | null> {
+  const cwd = scratchDir();
+  return withRpcProcess(command, ['acp'], { cwd, deadlineMs: 60_000 }, async (rpc) => {
+    await rpc.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: 'cloudcli-usage', title: 'CloudCLI Usage plugin', version: '1' },
+    }, 30_000);
+    const result = await rpc.request('session/new', { cwd, mcpServers: [] }, 50_000);
+    if (typeof result?.sessionId === 'string') {
+      await rpc.request('session/close', { sessionId: result.sessionId }, 5_000).catch(() => undefined);
+    }
+    return readTier(result);
+  });
+}
+
+// ── Status, cached ─────────────────────────────────────────────────────
+
+export class AntigravityCache {
+  private last: AntigravityStatus | null = null;
+  private nextAllowedAt = 0;
+  private inflight: Promise<void> | null = null;
+  private tier: { at: number; name: string | null } | null = null;
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  async get(): Promise<AntigravityStatus> {
+    if (this.inflight) await this.inflight;
+    else if (!this.last || this.now() >= this.nextAllowedAt) {
+      this.inflight = this.refresh().finally(() => { this.inflight = null; });
+      await this.inflight;
+    }
+    return this.last!;
+  }
+
+  private async refresh(): Promise<void> {
+    const now = this.now();
+    this.nextAllowedAt = now + AGY_CACHE_MS;
+    const command = findAgy();
+    const base: AntigravityStatus = {
+      installed: false, version: null, signedIn: null, tier: null, limits: [], text: null, notice: null, fetchedAt: now,
+    };
+    if (!command) {
+      this.last = { ...base, notice: 'The Antigravity CLI (agy) is not installed on this server.' };
+      return;
+    }
+    const version = (await run(command, ['--version'], 15_000)).stdout.trim().split('\n')[0] || null;
+    const json = await run(command, ['usage', '--json'], 45_000);
+    const status: AntigravityStatus = { ...base, installed: true, version };
+    if (json.code !== 0) {
+      const message = (json.stderr || json.stdout).replace(/^Error:\s*/i, '').trim();
+      if (isSignedOutMessage(message)) {
+        this.last = { ...status, signedIn: false, notice: NOT_SIGNED_IN };
+      } else {
+        this.nextAllowedAt = now + 60_000;
+        const reason = message || `exit code ${json.code}`;
+        this.last = { ...status, notice: `agy usage failed: ${reason}` };
+      }
+      return;
+    }
+    status.signedIn = true;
+    try {
+      status.limits = parseAgyQuota(JSON.parse(json.stdout));
+    } catch {
+      status.limits = [];
+    }
+    if (status.limits.length === 0) {
+      const text = await run(command, ['usage'], 45_000);
+      status.text = text.code === 0 && text.stdout.trim() ? text.stdout.trim().slice(0, 4000) : null;
+      if (!status.text) status.notice = 'agy usage returned no quota this plugin can show.';
+    }
+    status.tier = await this.readTier(command, now);
+    this.last = status;
+  }
+
+  private async readTier(command: string, now: number): Promise<string | null> {
+    if (this.tier && now - this.tier.at < TIER_CACHE_MS) return this.tier.name;
+    let name: string | null = null;
+    try {
+      name = await readTierOverAcp(command);
+    } catch (err) {
+      // Not signed in, or an agy without the tier: the badge just stays empty.
+      if (!(err instanceof RpcError)) name = this.tier?.name ?? null;
+    }
+    this.tier = { at: now, name };
+    return name;
+  }
+}

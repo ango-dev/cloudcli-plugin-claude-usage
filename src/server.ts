@@ -7,8 +7,18 @@ import { findOAuthToken, SETUP_TOKEN_NOTICE, setupTokenLive } from './oauth-toke
 import { PlanNameCache } from './profile.js';
 import { aggregate, isValidTimeZone } from './history.js';
 import { loadSessions } from './transcripts.js';
+import { combineRollouts } from './codex.js';
+import { loadRollouts } from './codex-scan.js';
+import { buildCodexLive, CodexLiveCache } from './codex-live.js';
+import { AntigravityCache, findAgy } from './antigravity.js';
+import { exists, findCli, localBin } from './cli.js';
 
 const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+// CloudCLI starts plugin servers with only PATH and HOME, so these are
+// normally the defaults.
+const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+const AGY_DIR = path.join(os.homedir(), '.gemini', 'antigravity-cli');
+const DAY_MS = 86_400_000;
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const PROFILE_URL = 'https://api.anthropic.com/api/oauth/profile';
 
@@ -83,6 +93,9 @@ async function getLive(): Promise<LiveResult & { planName: string | null; notice
     creds = readCredentials();
   } catch (err: any) {
     if (err?.setupToken) return setupTokenLive(Date.now()); // nothing is fetched
+    // Not signed in, or the token expired: a normal answer carrying the reason,
+    // because the host's rpc() drops an error answer's body ("RPC error 404").
+    if (err?.status === 404 || err?.status === 401) return { ...setupTokenLive(Date.now()), notice: String(err.message) };
     throw err;
   }
   const [live, planName] = await Promise.all([liveCache.get(), planNames.get(creds.accessToken)]);
@@ -96,7 +109,57 @@ async function getHistory(days: number, timeZone: string) {
   return { ...agg, timeZone };
 }
 
+// ── Codex ──────────────────────────────────────────────────────────────
+
+const findCodex = () => findCli('codex', process.env, [localBin('codex')]);
+const codexLive = new CodexLiveCache();
+
+/** Rollouts touched in the window, plus a day either side for time zones. */
+function codexRollouts(days: number) {
+  return loadRollouts(CODEX_HOME, Date.now() - (days + 2) * DAY_MS);
+}
+
+async function getCodexLive() {
+  const [live, rollouts] = await Promise.all([codexLive.get(findCodex()), codexRollouts(30)]);
+  return buildCodexLive(live, combineRollouts(rollouts).rateLimits, Date.now());
+}
+
+async function getCodexHistory(days: number, timeZone: string) {
+  const { sessions } = combineRollouts(await codexRollouts(days));
+  // No per-token prices for Codex: ChatGPT plans are not billed per token, and
+  // a guessed API price would be presented as more than it is.
+  const agg = aggregate(sessions, days, Date.now(), timeZone, () => null);
+  return { ...agg, timeZone, priced: false };
+}
+
+// ── Antigravity ────────────────────────────────────────────────────────
+
+const antigravity = new AntigravityCache();
+
+// ── Agents ─────────────────────────────────────────────────────────────
+
+/** Which agents this machine has: installed CLI or local data. Cheap, no processes started. */
+function getAgents() {
+  return {
+    agents: [
+      { id: 'claude', detected: exists(CLAUDE_DIR) },
+      { id: 'codex', detected: exists(CODEX_HOME) || findCodex() !== null },
+      { id: 'antigravity', detected: exists(AGY_DIR) || findAgy() !== null },
+    ],
+  };
+}
+
 // ── HTTP wiring ────────────────────────────────────────────────────────
+
+function readDays(url: URL): number {
+  return Math.min(Math.max(Number(url.searchParams.get('days')) || 30, 1), 365);
+}
+
+/** Optional IANA zone for the day boundaries; UTC when absent or unknown to this Node. */
+function readZone(url: URL): string {
+  const asked = url.searchParams.get('tz') || 'UTC';
+  return isValidTimeZone(asked) ? asked : 'UTC';
+}
 
 const server = http.createServer(async (req, res) => {
   res.setHeader('Content-Type', 'application/json');
@@ -107,13 +170,24 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'GET' && url.pathname === '/history') {
-      const days = Math.min(Math.max(Number(url.searchParams.get('days')) || 30, 1), 365);
-      // Optional IANA zone for the day boundaries. Without it, or when this Node
-      // does not know the zone, days are UTC dates; `timeZone` in the response
-      // says which zone was used.
-      const asked = url.searchParams.get('tz') || 'UTC';
-      const tz = isValidTimeZone(asked) ? asked : 'UTC';
-      res.end(JSON.stringify(await getHistory(days, tz)));
+      // `timeZone` in the response says which zone the days are dates in.
+      res.end(JSON.stringify(await getHistory(readDays(url), readZone(url))));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/agents') {
+      res.end(JSON.stringify(getAgents()));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/codex/live') {
+      res.end(JSON.stringify(await getCodexLive()));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/codex/history') {
+      res.end(JSON.stringify(await getCodexHistory(readDays(url), readZone(url))));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/antigravity') {
+      res.end(JSON.stringify(await antigravity.get()));
       return;
     }
     res.writeHead(404);

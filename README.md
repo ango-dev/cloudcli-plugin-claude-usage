@@ -1,7 +1,7 @@
 <div align="center">
   <img src="https://raw.githubusercontent.com/siteboon/claudecodeui/main/public/logo.svg" alt="CloudCLI" width="64" height="64">
   <h1>Claude Usage</h1>
-  <p>A Claude Code usage plugin for <a href="https://cloudcli.ai">CloudCLI Cloud</a> and <a href="https://github.com/siteboon/claudecodeui">CloudCLI UI</a></p>
+  <p>A coding-agent usage plugin (Claude Code, Codex, Google Antigravity) for <a href="https://cloudcli.ai">CloudCLI Cloud</a> and <a href="https://github.com/siteboon/claudecodeui">CloudCLI UI</a></p>
 </div>
 
 <p align="center">
@@ -15,21 +15,34 @@
 
 ---
 
-> **About this fork:** a restyled fork of [HandyS11/cloudcli-plugin-claude-usage](https://github.com/HandyS11/cloudcli-plugin-claude-usage),
-> made to match the theme of [ango-dev/claudecodeui](https://github.com/ango-dev/claudecodeui), a Claude Code-only
-> build of CloudCLI. HandyS11 has since merged the restyle upstream ([#8](https://github.com/HandyS11/cloudcli-plugin-claude-usage/pull/8)),
-> so this fork now tracks upstream and only shows the tab as **Usage** instead of "Claude Usage". The plugin
-> itself is HandyS11's work; its name, author credit and licence are kept.
+> **About this fork:** a fork of [HandyS11/cloudcli-plugin-claude-usage](https://github.com/HandyS11/cloudcli-plugin-claude-usage),
+> made for [ango-dev/claudecodeui](https://github.com/ango-dev/claudecodeui), a build of CloudCLI that runs
+> Claude Code, Codex and Google Antigravity. HandyS11 merged this fork's restyle upstream
+> ([#8](https://github.com/HandyS11/cloudcli-plugin-claude-usage/pull/8)); this fork tracks upstream and adds:
+> the tab is called **Usage**, and it shows **Codex** and **Antigravity** next to Claude Code, with a switcher
+> between them. The plugin itself, and everything about Claude Code below, is HandyS11's work; its name
+> (`claude-usage`), author credit and licence are kept.
 
-> **AI use:** this fork's changes (the restyle, phone layout and chart readout) were written with an AI coding
-> assistant, Claude Code. They were checked with the build, the tests and screenshots in light and dark mode,
-> but may still contain mistakes.
+> **AI use:** this fork's changes (the restyle, phone layout, chart readout, and the Codex and Antigravity
+> support) were written with an AI coding assistant, Claude Code. They were checked with the build, the tests
+> and screenshots in light and dark mode, but may still contain mistakes.
 
 ![Claude Usage plugin running in a CloudCLI tab: plan-limit gauges, 30-day token chart, and per-model/per-project cost breakdowns](banner.png)
 
 # Claude Usage — CloudCLI Plugin
 
-Shows the current usage of Claude Code in a CloudCLI tab:
+Shows the usage of your coding agents in a CloudCLI **Usage** tab. The tab lists
+the agents it finds on the server (their CLI is installed or their data folder
+exists) in a switcher like the host's own tab strip; the choice is remembered
+per browser.
+
+| Agent | Plan limits | 30-day history |
+|---|---|---|
+| Claude Code | Live, from Anthropic's usage endpoint | Tokens and estimated cost, from `~/.claude` transcripts |
+| Codex | Live from `codex app-server`, or as recorded by your last Codex turn | Tokens (no cost), from `~/.codex` rollouts |
+| Antigravity | From `agy usage`, when agy is signed in | Not available (see below) |
+
+### Claude Code
 
 - **Live plan limits** — session (5h window), weekly, and per-model utilization
   gauges with severity coloring and reset countdowns, straight from the same
@@ -42,7 +55,42 @@ Shows the current usage of Claude Code in a CloudCLI tab:
   today) and the history's day boundaries follow the browser's time zone by
   default. Type part of a zone name in the header (`berlin`, `new york`) to pick
   another; clear it and press Enter to follow the browser again. The choice is
-  remembered per browser.
+  remembered per browser. It applies to every agent.
+
+### Codex
+
+- **Rate limits** — the 5-hour and weekly windows of a ChatGPT plan (and any
+  other metered limit, by name), with used percentage and reset time. Read live
+  with `codex app-server` (`account/read`, `account/rateLimits/read`) when a
+  `codex` command is on the server's PATH (or in `~/.local/bin`) and signed in
+  with ChatGPT, at most every 5 minutes. Otherwise the plugin shows the windows
+  Codex recorded with your last turn (the `rate_limits` of the newest
+  `token_count` event in your rollouts), marked "recorded N ago, not read live"
+  with the reason. A window whose reset time has passed shows 0%.
+- **30-day history** — the same chart, totals and per-model / per-project
+  tables as for Claude Code, from `~/.codex/sessions/**/rollout-*.jsonl` and
+  `~/.codex/archived_sessions` (`$CODEX_HOME` if the plugin server has it). Each
+  model response's `token_usage_record` is counted once (by response id); rollouts
+  of older Codex versions without those records are counted from the growth of
+  `total_token_usage`. The stat cards show cached input instead of a cost: ChatGPT
+  plans aren't billed per token, and the plugin has no reliable per-token price
+  for Codex's models, so it does not guess one.
+
+### Antigravity
+
+- **Quota** — from `agy usage --json` (agy's own "Show account quota usage"
+  command), every 5 minutes. Quota buckets in its JSON (a remaining fraction or a
+  used percentage, with a reset time) are drawn as gauges; if the plugin does not
+  recognise the JSON, agy's own text output (`agy usage`) is shown as it is. The
+  plan tier in the badge comes from agy over ACP (`session/new` →
+  `_meta.antigravity.tier`, closed straight away, the same probe CloudCLI's model
+  picker makes). Only the signed-out behaviour of agy 1.5.30 could be checked
+  (it says "Please sign in to view account usage", shown as "Not signed in");
+  the signed-in JSON is read defensively because its format isn't documented.
+- **History** — not available, and the tab says so instead of showing numbers:
+  agy reports token counts only on a running chat's ACP stream, and its
+  conversation store is not a documented format. The plugin only runs the
+  `agy` binary; it never reads agy's sign-in, token store or conversation files.
 
 ## Installation
 
@@ -57,8 +105,15 @@ npm install && npm run build
 
 ## How it works
 
-The backend subprocess (`dist/server.js`) exposes two endpoints via the host's
-RPC proxy:
+The backend subprocess (`dist/server.js`) exposes these endpoints via the host's
+RPC proxy (every answer is a normal 200 with the reason inside, because the
+host's `rpc()` drops the body of an error answer):
+
+- `GET /agents` — which agents the server has (cheap: no process is started).
+- `GET /codex/live`, `GET /codex/history?days=30&tz=…` — Codex, as above.
+- `GET /antigravity` — agy's install, sign-in, tier and quota, as above.
+
+Claude Code's endpoints are HandyS11's:
 
 - `GET /live` — reads the OAuth token from `~/.claude/.credentials.json` and
   calls `https://api.anthropic.com/api/oauth/usage` (cached 5 minutes). It never
