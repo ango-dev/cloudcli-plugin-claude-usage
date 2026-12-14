@@ -1,7 +1,7 @@
 {
   "name": "claude-usage",
   "displayName": "Usage",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Plan-limit gauges and 30-day token history for Claude Code, Codex and Google Antigravity.",
   "author": "HandyS11",
   "icon": "icon.svg",

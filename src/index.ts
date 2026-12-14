@@ -63,11 +63,13 @@ function radius(minusPx = 0): string {
 const FALLBACKS = {
   light: {
     background: '60 14.3% 98.6%', foreground: '60 2.6% 7.6%', card: '0 0% 100%',
+    popover: '0 0% 100%', 'popover-foreground': '60 2.6% 7.6%',
     primary: '15.5 58.2% 43.1%', muted: '60 3.2% 93.9%', accent: '48 12.2% 92%', 'muted-foreground': '50 2.9% 40.8%',
     border: '60 1.7% 88.4%', input: '60 1.5% 87.3%', ring: '15.1 55.6% 52.4%', destructive: '4.1 59.1% 44.1%',
   },
   dark: {
     background: '0 0% 8.2%', foreground: '45 11.8% 93.3%', card: '60 1.6% 12.4%',
+    popover: '60 1.6% 12.4%', 'popover-foreground': '45 11.8% 93.3%',
     primary: '15.2 64.9% 63.1%', muted: '0 0% 12.9%', accent: '0 1.2% 16.7%', 'muted-foreground': '45 3.6% 56.1%',
     border: '0 1.2% 15.9%', input: '30 1.9% 21.2%', ring: '15.2 64.9% 63.1%', destructive: '9.9 72.5% 67.3%',
   },
@@ -75,11 +77,12 @@ const FALLBACKS = {
 
 type HostVar = keyof typeof FALLBACKS.light;
 
-interface ThemeColors { bg: string; surface: string; border: string; track: string; text: string; muted: string; accent: string; hover: string; highlight: string; ring: string; ok: string; warn: string; bad: string; pillBar: string; pillRing: string; shadow: string }
+interface ThemeColors { bg: string; surface: string; border: string; track: string; text: string; muted: string; accent: string; hover: string; highlight: string; ring: string; ok: string; warn: string; bad: string; pillBar: string; pillRing: string; shadow: string; popover: string; popoverText: string; popoverShadow: string }
 
 function themeColors(dark: boolean): ThemeColors {
   const fb = FALLBACKS[dark ? 'dark' : 'light'];
   const v = (name: HostVar): string => `hsl(var(--${name}, ${fb[name]}))`;
+  const shadowColor = dark ? '0 0% 0%' : '30 6% 15%';
   return {
     bg: v('background'),
     surface: v('card'),
@@ -100,7 +103,11 @@ function themeColors(dark: boolean): ThemeColors {
     // The host's PillBar: bg-muted/60, the active pill ring-border/50 and shadow-sm.
     pillBar: `hsl(var(--muted, ${fb.muted}) / 0.6)`,
     pillRing: `hsl(var(--border, ${fb.border}) / 0.5)`,
-    shadow: `hsl(var(--shadow-color, ${dark ? '0 0% 0%' : '30 6% 15%'}) / ${dark ? 0.3 : 0.08})`,
+    shadow: `hsl(var(--shadow-color, ${shadowColor}) / ${dark ? 0.3 : 0.08})`,
+    // The host's menus: bg-popover, text-popover-foreground, shadow-lg.
+    popover: v('popover'),
+    popoverText: v('popover-foreground'),
+    popoverShadow: `0 12px 28px -6px hsl(var(--shadow-color, ${shadowColor}) / 0.12), 0 4px 8px -4px hsl(var(--shadow-color, ${shadowColor}) / 0.06)`,
   };
 }
 
@@ -147,8 +154,8 @@ function ago(ms: number): string {
 
 // ── Time zone ───────────────────────────────────────────────────────────
 // Reset times and the history's day boundaries follow a time zone picked in the
-// header. The default ('') is the browser's own zone; the choice is kept per
-// browser in localStorage.
+// header's ⋯ menu. The default ('') is the browser's own zone; the choice is
+// kept per browser in localStorage.
 
 const TZ_STORAGE_KEY = 'claude-usage:time-zone';
 
@@ -199,22 +206,85 @@ export function formatResetAt(iso: string | null, timeZone: string, nowMs = Date
   }
 }
 
+/** The zone times are shown in: the picked one, or the browser's when none is picked (''). */
+export function effectiveTimeZone(picked: string): string {
+  return picked || browserTimeZone();
+}
+
+/** A zone id as people read it: "America/New York". */
+export function zoneLabel(zone: string): string {
+  return zone.replace(/_/g, ' ');
+}
+
+/** The menu row's second line: "Local time · Europe/Berlin", or the picked zone. */
+export function timeZoneSummary(picked: string, browser = browserTimeZone()): string {
+  return picked ? zoneLabel(picked) : `Local time · ${zoneLabel(browser)}`;
+}
+
+/** The header chip, shown only when times are not in the browser's own zone. */
+export function timeZoneChip(picked: string, browser = browserTimeZone()): string | null {
+  return picked && picked !== browser ? `Times in ${zoneLabel(picked)}` : null;
+}
+
+/** Lower case, underscores as spaces, single spaces: "new york" finds America/New_York. */
+function searchText(s: string): string {
+  return s.toLowerCase().replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/** How well `zone` matches `q` (0 best), or -1 when it does not. */
+function zoneRank(zone: string, q: string): number {
+  const z = searchText(zone);
+  const city = z.slice(z.lastIndexOf('/') + 1);
+  if (z === q || city === q) return 0;
+  if (city.startsWith(q)) return 1;
+  if (z.split(/[/ ]/).some((part) => part.startsWith(q))) return 2;
+  return z.includes(q) ? 3 : -1;
+}
+
 /**
- * What the picker's text means: '' (empty) follows the browser; otherwise the
- * listed zone it names, ignoring case, any other zone the runtime accepts, or
- * the only listed zone containing the text ("berlin", "new york").
- * null when it is not a time zone or matches several.
+ * The picker's list for a search: '' (the browser's zone) first, then the
+ * zones that match, best match first (the city, then any word, then any part
+ * of the name), in list order within each. An empty search lists them all.
  */
-export function resolveTimeZoneInput(value: string, choices: readonly string[]): string | null {
-  const v = value.trim();
-  if (v === '') return '';
-  const lower = v.toLowerCase();
-  const listed = choices.find((z) => z.toLowerCase() === lower);
-  if (listed) return listed;
-  if (isTimeZone(v)) return v;
-  const part = lower.replace(/\s+/g, '_');
-  const matches = choices.filter((z) => z.toLowerCase().includes(part));
-  return matches.length === 1 ? matches[0] : null;
+export function filterTimeZones(query: string, choices: readonly string[], browser = browserTimeZone()): string[] {
+  const q = searchText(query);
+  if (!q) return ['', ...choices];
+  const namesLocal = ['local', 'time', 'browser'].some((w) => w.startsWith(q)) || zoneRank(browser, q) >= 0;
+  const local = namesLocal ? [''] : [];
+  const ranked = choices
+    .map((zone, i) => ({ zone, i, rank: zoneRank(zone, q) }))
+    .filter((m) => m.rank >= 0)
+    .sort((a, b) => a.rank - b.rank || a.i - b.i);
+  return [...local, ...ranked.map((m) => m.zone)];
+}
+
+/**
+ * The highlighted row after a key in a list of `count` rows, or null when the
+ * key does not move it. Stops at either end, as the host's command lists do.
+ */
+export function nextActive(key: string, active: number, count: number): number | null {
+  if (count === 0) return null;
+  const page = 8;
+  switch (key) {
+    case 'ArrowDown': return active < 0 ? 0 : Math.min(count - 1, active + 1);
+    case 'ArrowUp': return active < 0 ? count - 1 : Math.max(0, active - 1);
+    case 'PageDown': return Math.min(count - 1, Math.max(active, 0) + page);
+    case 'PageUp': return Math.max(0, active - page);
+    case 'Home': return 0;
+    case 'End': return count - 1;
+    default: return null;
+  }
+}
+
+/** "UTC+9", "UTC-3:30", "UTC" for the zone's offset now; '' when unknown. */
+export function zoneOffset(zone: string, nowMs = Date.now()): string {
+  try {
+    const name = new Intl.DateTimeFormat('en-US', { timeZone: zone, timeZoneName: 'shortOffset' })
+      .formatToParts(nowMs).find((p) => p.type === 'timeZoneName')?.value ?? '';
+    return name === 'GMT' || name === 'GMT+0' ? 'UTC' : name.replace(/^GMT/, 'UTC');
+  } catch {
+    return '';
+  }
 }
 
 /** Note for the history card when the server used another zone than the one asked for; null when it used that one. */
@@ -238,22 +308,32 @@ export async function fetchHistory(
   return { history, note: historyZoneNote(timeZone, history.timeZone) };
 }
 
-/** Gives each mounted picker's datalist its own id. */
-let pickerCount = 0;
+type ZoneStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
-function loadTimeZone(): string {
+/** The browser's localStorage; reading it can throw when storage is blocked. */
+function browserStorage(): ZoneStorage | null {
   try {
-    const tz = localStorage.getItem(TZ_STORAGE_KEY) ?? '';
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** The picked zone, '' (the browser's) when none is kept or it is not a zone this browser knows. */
+export function loadTimeZone(storage: ZoneStorage | null = browserStorage()): string {
+  try {
+    const tz = storage?.getItem(TZ_STORAGE_KEY) ?? '';
     return tz && isTimeZone(tz) ? tz : '';
   } catch {
     return '';
   }
 }
 
-function saveTimeZone(tz: string): void {
+/** Keeps the picked zone; '' forgets it, so the browser's zone is followed again. */
+export function saveTimeZone(tz: string, storage: ZoneStorage | null = browserStorage()): void {
   try {
-    if (tz) localStorage.setItem(TZ_STORAGE_KEY, tz);
-    else localStorage.removeItem(TZ_STORAGE_KEY);
+    if (tz) storage?.setItem(TZ_STORAGE_KEY, tz);
+    else storage?.removeItem(TZ_STORAGE_KEY);
   } catch {
     // Storage blocked: the choice lasts until the tab is closed.
   }
@@ -541,6 +621,14 @@ function renderPills(c: ThemeColors, agents: AgentId[], current: AgentId): strin
 
 // Lucide-style glyphs drawn like the host's built-in tab headers.
 const GAUGE_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20a8 8 0 1 1 8-8"/><path d="M12 12l4-4"/><path d="M12 20v.01"/><path d="M20 12h.01"/><path d="M4 12h.01"/><path d="M6.3 6.3l.01.01"/></svg>';
+const ICON = (size: number, paths: string): string => `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+const MORE_ICON = ICON(16, '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>');
+const GLOBE_ICON = ICON(16, '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>');
+const CHIP_GLOBE_ICON = ICON(11, '<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>');
+const CHEVRON_RIGHT_ICON = ICON(16, '<path d="m9 18 6-6-6-6"/>');
+const CHEVRON_LEFT_ICON = ICON(14, '<path d="m15 18-6-6 6-6"/>');
+const CHECK_ICON = ICON(16, '<path d="M20 6 9 17l-5-5"/>');
+const SEARCH_ICON = ICON(16, '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>');
 const REFRESH_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>';
 
 // Layout, interaction states and motion that inline styles can't express.
@@ -569,22 +657,87 @@ const STYLES = `
   .cu-stat-value { font-size: 1.35rem; }
   .cu-gauge + .cu-gauge { margin-top: 14px; }
   .cu-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 10px; }
-  .cu-refresh { transition: background-color ${FAST} ${EASE}, color ${FAST} ${EASE}, scale ${FAST} ${EASE}; }
-  .cu-refresh:disabled { opacity: 0.5; cursor: default; }
-  .cu-refresh:focus-visible, .cu-tz:focus-visible { outline: 1px solid var(--cu-ring); outline-offset: 0; }
-  .cu-tz { transition: border-color ${FAST} ${EASE}; }
+  .cu-actions { position: relative; display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+  /* The host's ghost icon buttons in a tab header. */
+  .cu-icon-btn { position: relative; flex-shrink: 0; display: flex; align-items: center; justify-content: center; width: 28px; height: 28px;
+    padding: 0; border: 0; border-radius: calc(var(--radius, 0.625rem) - 2px); background: transparent; color: var(--cu-fg);
+    cursor: pointer; touch-action: manipulation;
+    transition: background-color ${FAST} ${EASE}, color ${FAST} ${EASE}, scale ${FAST} ${EASE}; }
+  .cu-icon-btn:disabled { opacity: 0.5; cursor: default; }
+  .cu-icon-btn[aria-expanded="true"] { background: var(--cu-hover-bg); }
+  .cu-icon-btn:focus-visible, .cu-chip:focus-visible { outline: 1px solid var(--cu-ring); outline-offset: 0; }
+  .cu-sub { display: flex; align-items: center; gap: 6px; min-width: 0; margin-top: 2px; }
+  .cu-sub > p { margin: 0; min-width: 4em; font-size: 0.75rem; line-height: 1rem; color: var(--cu-muted);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* 18px tall in a 16px line: the negative margin keeps the header from growing when it appears. */
+  .cu-chip { display: inline-flex; flex-shrink: 0; align-items: center; gap: 4px; max-width: 62%; height: 18px; margin: -1px 0; padding: 0 7px 0 6px;
+    border: 1px solid var(--cu-border); border-radius: 999px; background: transparent; color: var(--cu-muted);
+    font: inherit; font-size: 0.6875rem; line-height: 1; cursor: pointer; touch-action: manipulation;
+    transition: background-color ${FAST} ${EASE}, color ${FAST} ${EASE}; }
+  .cu-chip > svg { flex-shrink: 0; }
+  .cu-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  /* The host's menus (ActionMenu on a PopoverSurface): rounded-lg border bg-popover p-1 shadow-lg. */
+  .cu-pop { position: absolute; top: calc(100% + 6px); right: 0; z-index: 50; box-sizing: border-box;
+    display: flex; flex-direction: column; width: min(288px, calc(100cqw - 24px)); max-height: 420px; padding: 4px;
+    border: 1px solid var(--cu-border); border-radius: var(--radius, 0.625rem);
+    background: var(--cu-pop-bg); color: var(--cu-pop-fg); box-shadow: var(--cu-pop-shadow);
+    font-size: 0.875rem; line-height: 1.25rem; transform-origin: top right; }
+  .cu-pop[hidden] { display: none; }
+  .cu-pop[data-closing] { pointer-events: none; }
+  .cu-pop:focus { outline: none; }
+  .cu-pop > div { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+  .cu-mi { display: flex; width: 100%; align-items: flex-start; gap: 10px; padding: 6px 10px; border: 0;
+    border-radius: calc(var(--radius, 0.625rem) - 2px); background: transparent; color: inherit;
+    font: inherit; text-align: left; cursor: pointer; touch-action: manipulation; transition: background-color ${FAST} ${EASE}; }
+  .cu-mi:focus { outline: none; }
+  .cu-mi:focus-visible { background: var(--cu-hover-bg); }
+  .cu-mi-icon { display: flex; flex-shrink: 0; margin-top: 2px; opacity: 0.7; }
+  .cu-mi-end { align-self: center; margin-top: 0; opacity: 0.5; }
+  .cu-mi-text { flex: 1; min-width: 0; }
+  .cu-mi-text > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cu-mi-desc { margin-top: 2px; font-size: 0.75rem; line-height: 1rem; color: var(--cu-muted); }
+  .cu-back { display: flex; align-items: center; gap: 4px; align-self: flex-start; padding: 6px 8px 6px 6px; border: 0;
+    border-radius: calc(var(--radius, 0.625rem) - 4px); background: transparent; color: var(--cu-muted);
+    font: inherit; font-size: 0.75rem; line-height: 1rem; font-weight: 500; cursor: pointer; touch-action: manipulation;
+    transition: background-color ${FAST} ${EASE}, color ${FAST} ${EASE}; }
+  .cu-back:focus { outline: none; }
+  .cu-back:focus-visible { background: var(--cu-hover-bg); color: var(--cu-pop-fg); }
+  /* The host's CommandInput: a search icon and a borderless field over a hairline. */
+  .cu-search { display: flex; flex-shrink: 0; align-items: center; gap: 8px; margin: 0 -4px 4px; padding: 0 12px;
+    border-bottom: 1px solid var(--cu-border); color: var(--cu-muted); }
+  .cu-search > svg { flex-shrink: 0; }
+  .cu-search input { flex: 1; min-width: 0; height: 40px; padding: 0; border: 0; outline: none; background: transparent;
+    color: var(--cu-pop-fg); font: inherit; font-size: 0.875rem; }
+  .cu-search input::placeholder { color: var(--cu-muted); opacity: 1; }
+  .cu-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+  /* The host's CommandItem: px-2 py-1.5 rounded-sm, bg-accent when highlighted. */
+  .cu-opt { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: calc(var(--radius, 0.625rem) - 4px);
+    cursor: pointer; user-select: none; -webkit-user-select: none; }
+  .cu-opt[data-active] { background: var(--cu-hover-bg); }
+  .cu-check { display: flex; flex-shrink: 0; width: 16px; color: var(--cu-pop-fg); }
+  .cu-opt-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cu-opt-label > .cu-mi-desc { display: block; overflow: hidden; text-overflow: ellipsis; }
+  .cu-opt-detail { flex-shrink: 0; font-family: ${MONO}; font-size: 0.68rem; color: var(--cu-muted); }
+  .cu-sep { flex-shrink: 0; height: 1px; margin: 4px 8px; background: var(--cu-border); }
+  .cu-empty { padding: 24px 8px; text-align: center; color: var(--cu-muted); overflow-wrap: anywhere; }
   .cu-day { transition: background-color ${FAST} ${EASE}; }
   .cu-day[data-active] { background: var(--cu-day-active); }
   .cu-day[data-active] > div { opacity: 1 !important; }
   #cu-chart:focus { outline: none; }
   #cu-chart:focus-visible { outline: 1px solid var(--cu-ring); outline-offset: 4px; }
   @media (hover: hover) {
-    .cu-refresh:not(:disabled):hover { background: var(--cu-hover-bg) !important; color: var(--cu-hover-fg) !important; }
+    .cu-icon-btn:not(:disabled):hover, .cu-mi:hover, .cu-back:hover { background: var(--cu-hover-bg); color: var(--cu-hover-fg); }
+    .cu-chip:hover { background: var(--cu-hover-bg); color: var(--cu-hover-fg); }
     .cu-pill[aria-selected="false"]:hover { color: var(--cu-pill-active-fg); background: color-mix(in srgb, var(--cu-pill-active-bg) 50%, transparent); }
   }
   @media (prefers-reduced-motion: no-preference) {
     .cu-spin { animation: cu-spin 1s linear infinite; }
-    .cu-pill:active, .cu-refresh:active:not(:disabled) { scale: 0.97; }
+    .cu-pill:active, .cu-icon-btn:active:not(:disabled) { scale: 0.97; }
+    /* The host's .motion-popover: grows out of the corner nearest its button,
+       shrinks back on close; switching to the zone list fades the new view in. */
+    .cu-pop[data-open] { animation: cu-pop-in ${BASE} var(--motion-spring, ${EASE}) backwards; }
+    .cu-pop[data-closing] { animation: cu-pop-out var(--motion-exit, 140ms) var(--motion-ease-exit, cubic-bezier(0.4, 0, 1, 1)) forwards; }
+    .cu-pop .cu-swap { animation: cu-fade ${FAST} ease-out backwards; }
     /* A view that has just arrived: cards rise in one after another, gauges
        and bars grow from zero. Only on arrival, not on the minute re-render. */
     .cu-enter > * { animation: cu-rise ${SLOW} ${EASE} backwards; }
@@ -600,6 +753,15 @@ const STYLES = `
   @keyframes cu-grow-x { from { transform: scaleX(0); } }
   @keyframes cu-grow-y { from { transform: scaleY(0); } }
   @keyframes cu-fade { from { opacity: 0; } }
+  @keyframes cu-pop-in { from { opacity: 0; scale: 0.96; } 40% { opacity: 1; } }
+  @keyframes cu-pop-out { to { opacity: 0; scale: 0.97; } }
+  /* A finger is bigger than a 28px button: reach 44px tall without moving anything. */
+  @media (pointer: coarse) {
+    .cu-icon-btn::after { content: ''; position: absolute; inset: -8px -1px; }
+    .cu-chip { position: relative; }
+    .cu-chip::after { content: ''; position: absolute; inset: -8px -2px; }
+    .cu-opt, .cu-mi { padding-top: 9px; padding-bottom: 9px; }
+  }
   @container (max-width: 720px) {
     .cu-split { grid-template-columns: minmax(0, 1fr); }
   }
@@ -611,6 +773,354 @@ const STYLES = `
     .cu-stat-value { font-size: 1.2rem; }
   }
 `;
+
+// ── Time zone menu ──────────────────────────────────────────────────────
+// A ⋯ button in the header opens a menu like the host's ActionMenu. Its one
+// row, "Time zone", turns the menu into a search field over the zones (the
+// host's command list): arrows move, Enter picks, Escape closes. The button,
+// the menu and their state live outside the re-rendered header markup, so the
+// minute re-render does not close the menu or interrupt typing.
+
+/** Gives each mounted menu its own ids. */
+let menuCount = 0;
+
+type MenuFocus = 'item' | 'input' | 'surface' | 'none';
+
+interface ZoneMenuOptions {
+  /** The tab: the menu never reaches below it. */
+  root: HTMLElement;
+  trigger: HTMLButtonElement;
+  surface: HTMLElement;
+  choices: readonly string[];
+  /** The picked zone; '' follows the browser. */
+  picked: () => string;
+  onPick: (zone: string) => void;
+}
+
+interface ZoneMenu {
+  /** Opens on the menu or straight on the zone list. `returnFocus`: where focus goes on a keyboard close (the ⋯ button by default). */
+  open(view: 'menu' | 'zones', focus: MenuFocus, returnFocus?: () => HTMLElement | null): void;
+  close(restoreFocus: boolean): void;
+  isOpen(): boolean;
+  destroy(): void;
+}
+
+const ARRIVAL_MS = 160; // closed sooner than this, the menu just goes
+const EXIT_TIMEOUT_MS = 400;
+const OFFSETS_TTL_MS = 3_600_000; // offsets change with daylight saving time
+
+function createZoneMenu(o: ZoneMenuOptions): ZoneMenu {
+  const { trigger, surface, choices } = o;
+  const id = `cu-menu-${++menuCount}`;
+  trigger.id = `${id}-button`;
+  trigger.setAttribute('aria-haspopup', 'menu');
+  trigger.setAttribute('aria-expanded', 'false');
+  surface.id = id;
+  surface.className = 'cu-pop';
+  surface.tabIndex = -1;
+  surface.hidden = true;
+
+  let open = false;
+  let openedAt = 0;
+  let exitTimer = 0;
+  let returnFocus: () => HTMLElement | null = () => trigger;
+  /** The pointer that last pressed inside the menu: a finger does not get the keyboard pushed at it. */
+  let pointerType = '';
+  let list: string[] = [];
+  let active = -1;
+  let input: HTMLInputElement | null = null;
+  let listEl: HTMLElement | null = null;
+  let offsets = new Map<string, string>();
+  let offsetsAt = 0;
+
+  const reducedMotion = (): boolean => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+
+  function offsetOf(zone: string): string {
+    if (Date.now() - offsetsAt > OFFSETS_TTL_MS) {
+      offsets = new Map();
+      offsetsAt = Date.now();
+    }
+    let v = offsets.get(zone);
+    if (v === undefined) {
+      v = zoneOffset(zone);
+      offsets.set(zone, v);
+    }
+    return v;
+  }
+
+  /** Keeps the menu inside the tab, however short it is. */
+  function fitHeight(): void {
+    const room = o.root.getBoundingClientRect().bottom - surface.getBoundingClientRect().top - 12;
+    surface.style.maxHeight = `${Math.max(160, Math.min(420, Math.floor(room)))}px`;
+  }
+
+  function setView(role: 'menu' | 'dialog', html: string, swap: boolean): void {
+    surface.setAttribute('role', role);
+    if (role === 'menu') {
+      surface.removeAttribute('aria-label');
+      surface.setAttribute('aria-labelledby', trigger.id);
+    } else {
+      surface.removeAttribute('aria-labelledby');
+      surface.setAttribute('aria-label', 'Time zone');
+    }
+    surface.innerHTML = `<div${swap ? ' class="cu-swap"' : ''}>${html}</div>`;
+  }
+
+  function focusIn(focus: MenuFocus): void {
+    if (focus === 'item') surface.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    else if (focus === 'input') input?.focus();
+    else if (focus === 'surface') surface.focus();
+  }
+
+  function showMenu(focus: MenuFocus, swap: boolean): void {
+    input = null;
+    listEl = null;
+    setView('menu', `
+      <button type="button" role="menuitem" class="cu-mi" data-zones aria-haspopup="dialog">
+        <span class="cu-mi-icon">${GLOBE_ICON}</span>
+        <span class="cu-mi-text"><span>Time zone</span><span class="cu-mi-desc">${esc(timeZoneSummary(o.picked()))}</span></span>
+        <span class="cu-mi-icon cu-mi-end">${CHEVRON_RIGHT_ICON}</span>
+      </button>`, swap);
+    focusIn(focus);
+  }
+
+  function showZones(focus: MenuFocus, swap: boolean): void {
+    setView('dialog', `
+      <button type="button" class="cu-back" data-back aria-label="Back to the menu">${CHEVRON_LEFT_ICON}<span>Time zone</span></button>
+      <div class="cu-search">${SEARCH_ICON}<input type="text" role="combobox" aria-expanded="true" aria-controls="${id}-list"
+        aria-autocomplete="list" aria-label="Search time zones" placeholder="Search time zones…"
+        autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="done"></div>
+      <div class="cu-list" id="${id}-list" role="listbox" aria-label="Time zones"></div>`, swap);
+    input = surface.querySelector('input');
+    listEl = surface.querySelector('.cu-list');
+    list = filterTimeZones('', choices);
+    renderOptions(Math.max(0, list.indexOf(o.picked())));
+    focusIn(focus);
+  }
+
+  function renderOptions(nextActiveRow: number): void {
+    if (!listEl || !input) return;
+    const picked = o.picked();
+    const browser = browserTimeZone();
+    if (list.length === 0) {
+      listEl.innerHTML = `<div class="cu-empty">No time zone matches “${esc(input.value.trim())}”.</div>`;
+    } else {
+      listEl.innerHTML = list.map((zone, i) => {
+        const on = zone === picked;
+        const label = zone
+          ? esc(zoneLabel(zone))
+          : `Local time (browser)<span class="cu-mi-desc">${esc(zoneLabel(browser))}</span>`;
+        const sep = zone === '' && list.length > 1 ? '<div class="cu-sep" aria-hidden="true"></div>' : '';
+        return `<div class="cu-opt" role="option" id="${id}-o${i}" data-i="${i}" aria-selected="${on}">
+            <span class="cu-check">${on ? CHECK_ICON : ''}</span>
+            <span class="cu-opt-label">${label}</span>
+            <span class="cu-opt-detail">${esc(offsetOf(zone || browser))}</span>
+          </div>${sep}`;
+      }).join('');
+    }
+    active = -1;
+    setActive(list.length ? nextActiveRow : -1, 'start');
+  }
+
+  function setActive(i: number, scroll: 'nearest' | 'start' | null = 'nearest'): void {
+    if (!listEl || !input) return;
+    listEl.querySelector('[data-active]')?.removeAttribute('data-active');
+    active = i;
+    const el = i >= 0 ? listEl.querySelector<HTMLElement>(`[data-i="${i}"]`) : null;
+    if (!el) {
+      input.removeAttribute('aria-activedescendant');
+      return;
+    }
+    el.setAttribute('data-active', '');
+    input.setAttribute('aria-activedescendant', el.id);
+    if (scroll === 'start' && i > 0) {
+      // Opened on the picked zone: show it near the top, with a little of what comes before.
+      listEl.scrollTop = Math.max(0, el.offsetTop - listEl.offsetTop - el.offsetHeight * 2);
+    } else if (scroll === 'start') {
+      listEl.scrollTop = 0;
+    } else if (scroll) {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function pick(zone: string): void {
+    // Picking re-renders the header first, so a header chip to return to is the new one.
+    o.onPick(zone);
+    close(true);
+  }
+
+  function onOutsidePointer(e: PointerEvent): void {
+    const t = e.target as Element | null;
+    if (!t || surface.contains(t) || trigger.contains(t) || t.closest('[data-cu-menu-opener]')) return;
+    close(false);
+  }
+
+  function onEscape(e: KeyboardEvent): void {
+    if (e.key !== 'Escape') return;
+    // Spent on the menu: the host's own Escape handlers must not act on it too.
+    e.stopPropagation();
+    e.preventDefault();
+    close(true);
+  }
+
+  function openMenu(view: 'menu' | 'zones', focus: MenuFocus, back?: () => HTMLElement | null): void {
+    returnFocus = back ?? (() => trigger);
+    const swap = open;
+    if (!open) {
+      open = true;
+      openedAt = performance.now();
+      window.clearTimeout(exitTimer); // reopened while leaving: stop the exit
+      surface.removeEventListener('animationend', onExitEnd);
+      surface.removeAttribute('data-closing');
+      surface.removeAttribute('aria-hidden');
+      surface.inert = false;
+      surface.hidden = false;
+      surface.setAttribute('data-escape-layer', '');
+      surface.setAttribute('data-open', ''); // plays the arrival (cu-pop-in)
+      trigger.setAttribute('aria-expanded', 'true');
+      trigger.setAttribute('aria-controls', id);
+      fitHeight();
+      document.addEventListener('pointerdown', onOutsidePointer);
+      document.addEventListener('keydown', onEscape);
+      window.addEventListener('resize', fitHeight);
+    }
+    if (view === 'zones') showZones(focus, swap);
+    else showMenu(focus, swap);
+  }
+
+  function hide(): void {
+    window.clearTimeout(exitTimer);
+    surface.removeEventListener('animationend', onExitEnd);
+    surface.hidden = true;
+    surface.removeAttribute('data-closing');
+    surface.removeAttribute('aria-hidden');
+    surface.inert = false;
+    surface.innerHTML = '';
+  }
+
+  function onExitEnd(e: AnimationEvent): void {
+    if (e.target === surface) hide();
+  }
+
+  function close(restoreFocus: boolean): void {
+    if (!open) return;
+    open = false;
+    document.removeEventListener('pointerdown', onOutsidePointer);
+    document.removeEventListener('keydown', onEscape);
+    window.removeEventListener('resize', fitHeight);
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.removeAttribute('aria-controls');
+    // A leaving menu is no longer one: nothing should find it as an open layer.
+    for (const name of ['data-escape-layer', 'data-open', 'role', 'aria-label', 'aria-labelledby']) surface.removeAttribute(name);
+    input = null;
+    listEl = null;
+    const target = restoreFocus ? (returnFocus() ?? trigger) : null;
+    const animate = !reducedMotion() && typeof surface.getAnimations === 'function'
+      && performance.now() - openedAt >= ARRIVAL_MS;
+    if (animate) {
+      surface.inert = true;
+      surface.setAttribute('aria-hidden', 'true');
+      surface.setAttribute('data-closing', '');
+      surface.addEventListener('animationend', onExitEnd);
+      exitTimer = window.setTimeout(hide, EXIT_TIMEOUT_MS);
+    } else {
+      hide();
+    }
+    target?.focus();
+  }
+
+  trigger.addEventListener('click', (e) => {
+    if (open) close(false);
+    else openMenu('menu', e.detail === 0 ? 'item' : 'none'); // Enter or Space: into the menu
+  });
+  trigger.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    if (open) focusIn(input ? 'input' : 'item');
+    else openMenu('menu', 'item');
+  });
+
+  surface.addEventListener('pointerdown', (e) => { pointerType = e.pointerType; });
+  // A press on the list must not take focus from the search field (or the keyboard would close on a phone).
+  surface.addEventListener('mousedown', (e) => {
+    if ((e.target as Element).closest('.cu-list')) e.preventDefault();
+  });
+  surface.addEventListener('pointermove', (e) => {
+    if (e.pointerType !== 'mouse') return;
+    const row = (e.target as Element).closest<HTMLElement>('[role="option"]');
+    if (row) setActive(Number(row.dataset.i), null);
+  });
+  surface.addEventListener('click', (e) => {
+    const t = e.target as Element;
+    const byFinger = pointerType === 'touch' && e.detail > 0;
+    if (t.closest('[data-zones]')) showZones(byFinger ? 'surface' : 'input', true);
+    else if (t.closest('[data-back]')) showMenu(e.detail === 0 ? 'item' : 'surface', true);
+    else {
+      const row = t.closest<HTMLElement>('[role="option"]');
+      if (row) pick(list[Number(row.dataset.i)]);
+    }
+  });
+  surface.addEventListener('input', () => {
+    if (!input) return;
+    list = filterTimeZones(input.value, choices);
+    renderOptions(input.value.trim() ? 0 : Math.max(0, list.indexOf(o.picked())));
+  });
+  /** In the search field: arrows move the highlighted zone, Enter picks it. */
+  function onSearchKey(e: KeyboardEvent): void {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (active >= 0) pick(list[active]);
+      return;
+    }
+    // Home and End stay with the text field's caret.
+    if (e.key === 'Home' || e.key === 'End') return;
+    const next = nextActive(e.key, active, list.length);
+    if (next === null) return;
+    e.preventDefault();
+    setActive(next);
+  }
+
+  /** In the menu: arrows move between its rows; ArrowRight opens the zone list. */
+  function onMenuKey(e: KeyboardEvent, t: HTMLElement): void {
+    if (e.key === 'ArrowRight' && t.closest('[data-zones]')) {
+      e.preventDefault();
+      showZones('input', true);
+      return;
+    }
+    const items = Array.from(surface.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+    const next = nextActive(e.key, items.indexOf(t), items.length);
+    if (next === null) return;
+    e.preventDefault();
+    items[next].focus();
+  }
+
+  surface.addEventListener('keydown', (e) => {
+    const t = e.target as HTMLElement;
+    if (t.tagName === 'INPUT') onSearchKey(e);
+    else if (surface.getAttribute('role') === 'menu') onMenuKey(e, t);
+    else if (t.closest('[data-back]') && e.key === 'ArrowDown') {
+      e.preventDefault();
+      input?.focus();
+    }
+  });
+  // Tabbing out of the menu (or past its button) closes it, as leaving any menu does.
+  const onFocusOut = (e: FocusEvent): void => {
+    const to = e.relatedTarget as Node | null;
+    if (open && to && !surface.contains(to) && !trigger.contains(to)) close(false);
+  };
+  surface.addEventListener('focusout', onFocusOut);
+  trigger.addEventListener('focusout', onFocusOut);
+
+  return {
+    open: openMenu,
+    close,
+    isOpen: () => open,
+    destroy() {
+      close(false);
+      hide();
+    },
+  };
+}
 
 interface Section<L> {
   live: L | null;
@@ -688,42 +1198,33 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     claude: section<LiveData>(), codex: section<CodexLive>(), antigravity: { status: null, error: null },
     loading: false, activeDay: null, timeZone: loadTimeZone(), enter: true,
   };
-  const zone = (): string => state.timeZone || browserTimeZone();
+  const zone = (): string => effectiveTimeZone(state.timeZone);
 
-  // The picker lives outside the re-rendered header markup, so the 60s re-render
-  // does not interrupt typing. `order` places it before the refresh button.
-  // A text field with a datalist: type part of a name ("berlin") to filter.
-  const choices = timeZoneChoices();
-  const tzList = document.createElement('datalist');
-  tzList.id = `cu-tz-list-${++pickerCount}`;
-  for (const z of choices) tzList.append(new Option(z, z));
-  const tzInput = document.createElement('input');
-  tzInput.type = 'text';
-  tzInput.className = 'cu-tz';
-  tzInput.setAttribute('list', tzList.id);
-  tzInput.placeholder = `Browser (${browserTimeZone()})`;
-  tzInput.title = 'Time zone for reset times and history days. Type to search; clear and press Enter to follow the browser.';
-  tzInput.setAttribute('aria-label', 'Time zone');
-  tzInput.autocomplete = 'off';
-  tzInput.spellcheck = false;
-  tzInput.value = state.timeZone;
-  Object.assign(tzInput.style, {
-    order: '1', marginLeft: 'auto', flexShrink: '1', minWidth: '0', width: '170px',
-    fontSize: '0.72rem', fontFamily: SANS, padding: '3px 6px', background: 'transparent', boxSizing: 'border-box',
+  // The header: the title block is re-rendered; the actions keep the ⋯ button
+  // and its menu, which outlive every render (see createZoneMenu).
+  const titleBlock = document.createElement('div');
+  Object.assign(titleBlock.style, { flex: '1', minWidth: '0' });
+  const actions = document.createElement('div');
+  actions.className = 'cu-actions';
+  const refreshSlot = document.createElement('div');
+  refreshSlot.style.display = 'contents';
+  const moreButton = document.createElement('button');
+  moreButton.type = 'button';
+  moreButton.className = 'cu-icon-btn';
+  moreButton.title = 'More options';
+  moreButton.setAttribute('aria-label', 'More options');
+  moreButton.innerHTML = MORE_ICON;
+  const menuSurface = document.createElement('div');
+  actions.append(refreshSlot, moreButton, menuSurface);
+  header.append(titleBlock, actions);
+
+  const menu = createZoneMenu({
+    root, trigger: moreButton, surface: menuSurface, choices: timeZoneChoices(),
+    picked: () => state.timeZone,
+    onPick: setTimeZone,
   });
 
-  /** `committed`: Enter was pressed. Only then does an empty field mean "follow the browser". */
-  function applyTimeZone(committed: boolean): void {
-    if (!committed && tzInput.value.trim() === '') {
-      tzInput.value = state.timeZone; // cleared to search, then left: keep the zone
-      return;
-    }
-    const next = resolveTimeZoneInput(tzInput.value, choices);
-    if (next === null) {
-      tzInput.value = state.timeZone; // not a zone: put the current one back
-      return;
-    }
-    tzInput.value = next;
+  function setTimeZone(next: string): void {
     if (next === state.timeZone) return;
     state.timeZone = next;
     saveTimeZone(next);
@@ -732,29 +1233,13 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     void loadHistory(state.agent).then(() => render(api.context));
   }
 
-  // Picking a suggestion sets the exact name: apply it at once. Typed text is
-  // applied on Enter or when the field loses focus; part of a name works when
-  // only one zone contains it.
-  tzInput.addEventListener('input', () => {
-    if (choices.includes(tzInput.value)) applyTimeZone(false);
+  // The header chip ("Times in Asia/Tokyo") opens the zone list directly.
+  titleBlock.addEventListener('click', (e) => {
+    if (!(e.target as Element).closest('.cu-chip')) return;
+    const byFinger = (e as PointerEvent).pointerType === 'touch';
+    menu.open('zones', e.detail === 0 || !byFinger ? 'input' : 'surface',
+      () => titleBlock.querySelector<HTMLElement>('.cu-chip'));
   });
-  tzInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') applyTimeZone(true);
-  });
-  tzInput.addEventListener('change', () => applyTimeZone(false));
-  // Select the current name on focus, so typing starts a new search. A click's
-  // mouseup would undo the selection (Chrome), so it is skipped once.
-  let skipMouseUp = false;
-  tzInput.addEventListener('mousedown', () => { skipMouseUp = document.activeElement !== tzInput; });
-  tzInput.addEventListener('mouseup', (e) => {
-    if (skipMouseUp) e.preventDefault();
-    skipMouseUp = false;
-  });
-  tzInput.addEventListener('focus', () => tzInput.select());
-
-  const headerContent = document.createElement('div');
-  headerContent.style.display = 'contents';
-  header.append(headerContent, tzInput, tzList);
 
   function renderView(c: ThemeColors): string {
     const tz = zone();
@@ -776,22 +1261,30 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     root.style.background = c.bg;
     root.style.color = c.text;
     header.style.borderBottom = `1px solid ${c.border}`;
-    Object.assign(tzInput.style, { color: c.text, border: `1px solid ${c.border}`, borderRadius: radius(2) });
-    headerContent.innerHTML = `
-      <div style="min-width:0">
-        <div style="display:flex;align-items:center;gap:8px;min-width:0">
-          <span style="display:flex;flex-shrink:0;color:${c.accent}">${GAUGE_ICON}</span>
-          <h3 style="margin:0;flex-shrink:0;font-size:0.875rem;font-weight:600;line-height:1.25rem">Usage</h3>
-          ${badge(c, agentBadge(state))}
-        </div>
-        <p style="margin:2px 0 0;font-size:0.75rem;line-height:1rem;color:${c.muted};overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Plan limits and 30-day token history${state.agents.length > 1 ? '' : ` · ${AGENT_NAMES[state.agent]}`}</p>
+    // Colours of the header buttons, the chip and the menu.
+    const vars: Record<string, string> = {
+      '--cu-fg': c.text, '--cu-muted': c.muted, '--cu-border': c.border, '--cu-ring': c.ring,
+      '--cu-hover-bg': c.hover, '--cu-hover-fg': c.text,
+      '--cu-pop-bg': c.popover, '--cu-pop-fg': c.popoverText, '--cu-pop-shadow': c.popoverShadow,
+    };
+    for (const [name, value] of Object.entries(vars)) root.style.setProperty(name, value);
+    const chip = timeZoneChip(state.timeZone);
+    const subtitle = 'Plan limits and 30-day token history' + (state.agents.length > 1 ? '' : ` · ${AGENT_NAMES[state.agent]}`);
+    titleBlock.innerHTML = `
+      <div style="display:flex;align-items:center;gap:8px;min-width:0">
+        <span style="display:flex;flex-shrink:0;color:${c.accent}">${GAUGE_ICON}</span>
+        <h3 style="margin:0;flex-shrink:0;font-size:0.875rem;font-weight:600;line-height:1.25rem">Usage</h3>
+        ${badge(c, agentBadge(state))}
       </div>
-      <button id="cu-refresh" class="cu-refresh" type="button" title="Refresh" aria-label="Refresh"${state.loading ? ' disabled' : ''}
-        style="order:2;--cu-ring:${c.ring};--cu-hover-bg:${c.hover};--cu-hover-fg:${c.text};flex-shrink:0;display:flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;background:transparent;border:0;color:${c.text};border-radius:${radius(2)};cursor:pointer">
+      <div class="cu-sub">
+        <p>${subtitle}</p>
+        ${chip ? `<button type="button" class="cu-chip" data-cu-menu-opener aria-haspopup="dialog" title="${esc(chip)}. Change the time zone.">${CHIP_GLOBE_ICON}<span>${esc(chip)}</span></button>` : ''}
+      </div>`;
+    refreshSlot.innerHTML = `
+      <button id="cu-refresh" class="cu-icon-btn cu-refresh" type="button" title="Refresh" aria-label="Refresh"${state.loading ? ' disabled' : ''}>
         <span style="display:flex"${state.loading ? ' class="cu-spin"' : ''}>${REFRESH_ICON}</span>
-      </button>
-    `;
-    header.querySelector('#cu-refresh')?.addEventListener('click', () => void load(true));
+      </button>`;
+    refreshSlot.querySelector('#cu-refresh')?.addEventListener('click', () => void load(true));
     nav.style.display = state.agents.length > 1 ? '' : 'none';
     nav.innerHTML = state.agents.length > 1 ? renderPills(c, state.agents, state.agent) : '';
     body.innerHTML = `<div class="cu-view${state.enter ? ' cu-enter' : ''}" role="tabpanel" aria-label="${AGENT_NAMES[state.agent]} usage">${renderView(c)}</div>`;
@@ -1007,6 +1500,7 @@ export function mount(container: HTMLElement, api: PluginAPI): void {
     window.clearInterval(tick);
     window.removeEventListener('pointerup', endDrag);
     window.removeEventListener('pointercancel', endDrag);
+    menu.destroy();
     unsubscribe();
   };
 }

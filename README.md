@@ -51,11 +51,13 @@ per browser.
 - **30-day history** — daily token bar chart, totals (tokens / estimated cost /
   sessions), and per-model / per-project breakdowns, parsed locally from
   `~/.claude/projects/**/*.jsonl` transcripts.
-- **Time zone picker** — reset times (`HH:MM`, with the date when it is not
-  today) and the history's day boundaries follow the browser's time zone by
-  default. Type part of a zone name in the header (`berlin`, `new york`) to pick
-  another; clear it and press Enter to follow the browser again. The choice is
-  remembered per browser. It applies to every agent.
+- **Time zone** — reset times (`HH:MM`, with the date when it is not today)
+  and the history's day boundaries follow the browser's time zone by default.
+  To use another, open the **⋯** menu in the tab header, choose **Time zone**
+  and search for it (`berlin`, `new york`; arrows and Enter work too); **Local
+  time (browser)** at the top of the list follows the browser again. While
+  another zone is in use, the header says so ("Times in Asia/Tokyo"; click it to
+  change). The choice is remembered per browser and applies to every agent.
 
 ### Codex
 
