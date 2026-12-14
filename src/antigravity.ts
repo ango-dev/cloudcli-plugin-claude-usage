@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { findCli, localBin } from './cli.js';
 import { RpcError, withRpcProcess } from './jsonrpc.js';
+import type { RpcConnection } from './jsonrpc.js';
 import type { LiveLimit } from './live.js';
 
 // Google Antigravity (`agy`). Everything here comes from running the user's
@@ -19,9 +20,12 @@ import type { LiveLimit } from './live.js';
 //   percentage becomes a gauge; if none is recognised, agy's own text output
 //   (`agy usage`) is shown as it is.
 // - `agy acp`: `initialize` advertises `_meta.antigravity.tier`; the tier
-//   itself is on a `session/new` result (`_meta.antigravity.tier.name`), which
-//   needs a sign-in. A session that is never prompted is not listed by agy,
-//   the same probe CloudCLI's own Antigravity model picker makes.
+//   itself is on a `session/new` or `session/resume` result
+//   (`_meta.antigravity.tier.name`), which needs a sign-in. agy keeps every
+//   session it creates, even one never prompted (`agy conversations list`
+//   shows it as "(untitled)"), and has no `session/close`, so the plugin makes
+//   one probe session and resumes it from then on (its id is kept in the
+//   plugin's scratch directory), as CloudCLI's own model picker does.
 // - No token history: agy reports token usage only on a live chat's ACP
 //   stream, and its conversation store is not a documented format.
 
@@ -215,6 +219,47 @@ export function readTier(result: any): string | null {
   return firstString(tier, ['name', 'displayName', 'id']);
 }
 
+const PROBE_SESSION_FILE = 'probe-session.json';
+
+function readKeptProbeSession(dir: string): string | null {
+  try {
+    const kept = JSON.parse(fs.readFileSync(path.join(dir, PROBE_SESSION_FILE), 'utf8'));
+    return typeof kept?.sessionId === 'string' && kept.sessionId ? kept.sessionId : null;
+  } catch {
+    return null;
+  }
+}
+
+function keepProbeSession(dir: string, sessionId: string): void {
+  try {
+    fs.writeFileSync(path.join(dir, PROBE_SESSION_FILE), JSON.stringify({ sessionId }));
+  } catch {
+    // Next time a new probe session is made; nothing else depends on it.
+  }
+}
+
+/**
+ * The tier from the kept probe session (`session/resume`), or from a new one
+ * when there is none or agy no longer has it. Returns the session to keep.
+ */
+export async function readTierFromProbeSession(
+  rpc: Pick<RpcConnection, 'request'>,
+  cwd: string,
+  keptSessionId: string | null,
+): Promise<{ tier: string | null; sessionId: string | null }> {
+  if (keptSessionId) {
+    try {
+      const resumed = await rpc.request('session/resume', { sessionId: keptSessionId, cwd, mcpServers: [] }, 50_000);
+      return { tier: readTier(resumed), sessionId: keptSessionId };
+    } catch (err) {
+      // Signed out: no new session would work either.
+      if (err instanceof RpcError && isSignedOutMessage(err.message)) throw err;
+    }
+  }
+  const created = await rpc.request('session/new', { cwd, mcpServers: [] }, 50_000);
+  return { tier: readTier(created), sessionId: typeof created?.sessionId === 'string' ? created.sessionId : null };
+}
+
 async function readTierOverAcp(command: string): Promise<string | null> {
   const cwd = scratchDir();
   return withRpcProcess(command, ['acp'], { cwd, deadlineMs: 60_000 }, async (rpc) => {
@@ -223,11 +268,10 @@ async function readTierOverAcp(command: string): Promise<string | null> {
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: 'cloudcli-usage', title: 'CloudCLI Usage plugin', version: '1' },
     }, 30_000);
-    const result = await rpc.request('session/new', { cwd, mcpServers: [] }, 50_000);
-    if (typeof result?.sessionId === 'string') {
-      await rpc.request('session/close', { sessionId: result.sessionId }, 5_000).catch(() => undefined);
-    }
-    return readTier(result);
+    const kept = readKeptProbeSession(cwd);
+    const { tier, sessionId } = await readTierFromProbeSession(rpc, cwd, kept);
+    if (sessionId && sessionId !== kept) keepProbeSession(cwd, sessionId);
+    return tier;
   });
 }
 

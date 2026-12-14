@@ -79,14 +79,16 @@ per browser.
 ### Antigravity
 
 - **Quota** — from `agy usage --json` (agy's own "Show account quota usage"
-  command), every 5 minutes. Quota buckets in its JSON (a remaining fraction or a
-  used percentage, with a reset time) are drawn as gauges; if the plugin does not
-  recognise the JSON, agy's own text output (`agy usage`) is shown as it is. The
-  plan tier in the badge comes from agy over ACP (`session/new` →
-  `_meta.antigravity.tier`, closed straight away, the same probe CloudCLI's model
-  picker makes). Only the signed-out behaviour of agy 1.5.30 could be checked
-  (it says "Please sign in to view account usage", shown as "Not signed in");
-  the signed-in JSON is read defensively because its format isn't documented.
+  command), every 5 minutes. Its JSON is Google's quota summary: groups of
+  buckets (a remaining fraction and a reset time each). Each bucket is drawn as
+  a gauge of the share used, like Claude's and Codex's, named with its group
+  ("Gemini models · Weekly Limit"); disabled buckets and ones without a fraction
+  are left out. Other quota-like JSON is read defensively, and if the plugin
+  does not recognise the JSON, agy's own text output (`agy usage`) is shown as
+  it is. The plan tier in the badge comes from agy over ACP
+  (`_meta.antigravity.tier` on a session result). agy keeps every session it
+  creates and has no way to close one, so the plugin makes a single probe
+  session and resumes it on every later lookup (at most once an hour).
 - **History** — not available, and the tab says so instead of showing numbers:
   agy reports token counts only on a running chat's ACP stream, and its
   conversation store is not a documented format. The plugin only runs the

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isSignedOutMessage, parseAgyQuota, readTier, readTime } from './antigravity.js';
+import { isSignedOutMessage, parseAgyQuota, readTier, readTierFromProbeSession, readTime } from './antigravity.js';
+import { RpcError } from './jsonrpc.js';
 
 test('isSignedOutMessage recognises what agy 1.5.30 prints when signed out', () => {
   assert.ok(isSignedOutMessage('Please sign in to view account usage. Launch the CLI without arguments to sign in.'));
@@ -93,4 +94,45 @@ test('readTime', () => {
   assert.equal(readTime(1797300000000), new Date(1797300000000).toISOString());
   assert.equal(readTime('soon'), null);
   assert.equal(readTime(undefined), null);
+});
+
+// agy keeps every session it creates, even one never prompted, and 1.5.30 has
+// no session/close: a new session per tier lookup left an "(untitled)"
+// conversation behind each hour.
+function fakeAgy(known: Set<string>) {
+  const calls: Array<[string, any]> = [];
+  let counter = 0;
+  return {
+    calls,
+    async request(method: string, params: any) {
+      calls.push([method, params]);
+      if (method === 'session/resume') {
+        if (!known.has(params.sessionId)) throw new RpcError(`Failed to read session ${params.sessionId}`, -32603);
+        return { sessionId: params.sessionId, _meta: { antigravity: { tier: { name: 'Google AI Pro' } } } };
+      }
+      if (method === 'session/new') {
+        const sessionId = `probe-${++counter}`;
+        known.add(sessionId);
+        return { sessionId, _meta: { antigravity: { tier: { name: 'Google AI Pro' } } } };
+      }
+      throw new RpcError(`Method not found: ${method}`, -32601);
+    },
+  };
+}
+
+test('readTierFromProbeSession makes one probe session and resumes it afterwards', async () => {
+  const known = new Set<string>();
+  const agy = fakeAgy(known);
+  const first = await readTierFromProbeSession(agy, '/scratch', null);
+  assert.deepEqual(first, { tier: 'Google AI Pro', sessionId: 'probe-1' });
+  const second = await readTierFromProbeSession(agy, '/scratch', first.sessionId);
+  assert.deepEqual(second, { tier: 'Google AI Pro', sessionId: 'probe-1' });
+  assert.deepEqual(agy.calls.map(([method]) => method), ['session/new', 'session/resume']);
+});
+
+test('readTierFromProbeSession replaces a probe session agy no longer has', async () => {
+  const agy = fakeAgy(new Set());
+  const result = await readTierFromProbeSession(agy, '/scratch', 'gone');
+  assert.deepEqual(result, { tier: 'Google AI Pro', sessionId: 'probe-1' });
+  assert.deepEqual(agy.calls.map(([method]) => method), ['session/resume', 'session/new']);
 });
