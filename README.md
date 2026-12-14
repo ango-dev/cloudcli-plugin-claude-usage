@@ -38,6 +38,11 @@ Shows the current usage of Claude Code in a CloudCLI tab:
 - **30-day history** — daily token bar chart, totals (tokens / estimated cost /
   sessions), and per-model / per-project breakdowns, parsed locally from
   `~/.claude/projects/**/*.jsonl` transcripts.
+- **Time zone picker** — reset times (`HH:MM`, with the date when it is not
+  today) and the history's day boundaries follow the browser's time zone by
+  default. Type part of a zone name in the header (`berlin`, `new york`) to pick
+  another; clear it and press Enter to follow the browser again. The choice is
+  remembered per browser.
 
 ## Installation
 
@@ -62,9 +67,11 @@ RPC proxy:
   plan's display name (e.g. "Ultra") from `https://api.anthropic.com/api/oauth/profile`
   (cached 1 hour per token), since the credentials file only holds internal codes
   like `max` / `max_20x`; those codes are the fallback and the badge's hover text.
-- `GET /history?days=30` — parses local session transcripts (deduped by message
+- `GET /history?days=30&tz=Asia/Shanghai` — parses local session transcripts (deduped by message
   id, cached by file mtime) and aggregates tokens and estimated cost by day,
-  model, and project. Costs use a bundled price table; unknown models show "—".
+  model, and project. Days are calendar dates in `tz` (an IANA zone). When it is
+  omitted or unknown to the server's Node, days are UTC dates; the response's
+  `timeZone` says which zone was used, and the tab notes a fallback. Costs use a bundled price table; unknown models show "—".
 
 Both sections fail independently — no credentials still shows history, and
 vice-versa.
@@ -85,6 +92,26 @@ To stay well under it, the plugin:
   5 → 10 → 20 → 40 → 60 minutes between attempts;
 - keeps showing the last good reading (marked as stale, with the reason) while
   it waits, instead of blanking the gauges.
+
+### Signing in with a setup token
+
+Servers and containers often sign Claude Code in with `CLAUDE_CODE_OAUTH_TOKEN`
+(a long-lived token from `claude setup-token`) and have no
+`~/.claude/.credentials.json`. When that file is missing, the plugin looks for the
+token in:
+
+1. its own environment;
+2. `env.CLAUDE_CODE_OAUTH_TOKEN` in `$CLAUDE_CONFIG_DIR/settings.json`
+   (default `~/.claude/settings.json`). CloudCLI starts plugin servers without
+   the variable, so if you only pass it to the CloudCLI process, add it there too.
+
+The value `empty` counts as unset. If the credentials file exists, it is used
+as before and the token is ignored.
+
+Live plan limits are not available for this sign-in: the usage endpoint
+answers setup tokens with HTTP 429. The token is only detected, never sent:
+the live section says the limits aren't available for a setup-token sign-in
+(instead of "No Claude Code credentials found"), and the history works as usual.
 
 ## Development
 
