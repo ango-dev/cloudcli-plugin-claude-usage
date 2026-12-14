@@ -12,10 +12,12 @@ import type { LiveLimit } from './live.js';
 //
 // What agy 1.5.30 offers, as checked while signed out:
 // - `agy usage --json` ("Show account quota usage"). Signed out it exits 1
-//   with "Please sign in to view account usage." on stderr. The signed-in JSON
-//   could not be checked, so it is read defensively: any object carrying a
-//   remaining fraction or a used percentage becomes a gauge; if none is
-//   recognised, agy's own text output (`agy usage`) is shown as it is.
+//   with "Please sign in to view account usage." on stderr. Signed in it
+//   prints Google's quota summary (groups of buckets, each with a remaining
+//   fraction and a reset time; see parseQuotaSummary). Any other shape is
+//   read defensively: any object carrying a remaining fraction or a used
+//   percentage becomes a gauge; if none is recognised, agy's own text output
+//   (`agy usage`) is shown as it is.
 // - `agy acp`: `initialize` advertises `_meta.antigravity.tier`; the tier
 //   itself is on a `session/new` result (`_meta.antigravity.tier.name`), which
 //   needs a sign-in. A session that is never prompted is not listed by agy,
@@ -101,8 +103,78 @@ function usedPercent(o: any): number | null {
   return firstNumber(o, ['usedPercentage', 'used_percentage', 'usedPercent', 'used_percent', 'percentUsed', 'percent_used']);
 }
 
+function readReset(o: any): string | null {
+  return readTime(o?.resetTime ?? o?.reset_time ?? o?.resetsAt ?? o?.resets_at ?? o?.resetAt);
+}
+
+/**
+ * agy names its buckets for what is left ("Weekly Limit Remaining"), but the
+ * gauges show what is used, like Claude's and Codex's, so the word goes.
+ */
+function bucketLabel(bucket: any): string {
+  const name = firstString(bucket, LABEL_KEYS) ?? firstString(bucket, ['window']) ?? 'Quota';
+  const words = name.split(' ').filter((word) => word !== '');
+  if (words.length > 1 && words[0].toLowerCase() === 'remaining') words.shift();
+  if (words.length > 1 && words[words.length - 1].toLowerCase() === 'remaining') words.pop();
+  return words.join(' ') || name;
+}
+
+const asArray = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+
+/** The RetrieveUserQuotaSummaryResponse in agy's JSON (top level, or nested under a key). */
+function findQuotaSummary(node: any, depth = 0): any | null {
+  if (depth > 4 || node === null || typeof node !== 'object' || Array.isArray(node)) return null;
+  if (Array.isArray(node.groups) || Array.isArray(node.buckets)) return node;
+  for (const value of Object.values(node)) {
+    const found = findQuotaSummary(value, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * `agy usage --json` is Google's quota summary: `groups` (a display name and
+ * its buckets) and the same buckets again, ungrouped, under `buckets`. Each
+ * bucket carries `remainingFraction` (or `remainingAmount`), `resetTime` and
+ * `disabled`. A bucket appears once, under its group's name; a disabled one,
+ * or one without a fraction to draw, is left out.
+ */
+function parseQuotaSummary(summary: any): LiveLimit[] {
+  const out: LiveLimit[] = [];
+  const seenBuckets = new Set<string>();
+  const seenRows = new Set<string>();
+  const add = (bucket: any, group: string | null) => {
+    if (!bucket || typeof bucket !== 'object') return;
+    const bucketId = firstString(bucket, ['bucketId', 'bucket_id']);
+    if (bucketId) {
+      if (seenBuckets.has(bucketId)) return;
+      seenBuckets.add(bucketId);
+    }
+    if (bucket.disabled === true) return;
+    const pct = usedPercent(bucket);
+    if (pct === null) return;
+    const label = group ? `${group} · ${bucketLabel(bucket)}` : bucketLabel(bucket);
+    const resetsAt = readReset(bucket);
+    const row = `${label}\n${resetsAt}`;
+    if (seenRows.has(row)) return;
+    seenRows.add(row);
+    out.push({ kind: 'quota', label, percent: Math.round(Math.max(0, Math.min(100, pct))), severity: 'normal', resetsAt, model: group });
+  };
+  for (const group of asArray(summary.groups)) {
+    const name = firstString(group, ['displayName', 'display_name', 'name', 'description']);
+    for (const bucket of asArray(group?.buckets)) add(bucket, name);
+  }
+  for (const bucket of asArray(summary.buckets)) add(bucket, null);
+  return out;
+}
+
 /** Every quota-like object in agy's JSON, as gauges. */
 export function parseAgyQuota(json: unknown): LiveLimit[] {
+  const summary = findQuotaSummary(json);
+  if (summary) {
+    const limits = parseQuotaSummary(summary);
+    if (limits.length > 0) return limits;
+  }
   const out: LiveLimit[] = [];
   const seen = new Set<string>();
   const visit = (node: any, key: string, depth: number) => {
@@ -114,7 +186,7 @@ export function parseAgyQuota(json: unknown): LiveLimit[] {
     const pct = usedPercent(node);
     if (pct !== null) {
       const label = firstString(node, LABEL_KEYS) ?? (key || 'Quota');
-      const resetsAt = readTime(node.resetTime ?? node.reset_time ?? node.resetsAt ?? node.resets_at ?? node.resetAt);
+      const resetsAt = readReset(node);
       const id = `${label}\n${resetsAt}`;
       if (!seen.has(id)) {
         seen.add(id);
